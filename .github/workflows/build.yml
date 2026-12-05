@@ -1,0 +1,227 @@
+name: Build WiFi APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Generate Android project
+        run: |
+          mkdir -p app/src/main/java/com/local/wifi app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'WifiLogin'
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2'
+            id 'org.jetbrains.kotlin.android' version '1.9.24'
+          }
+          android {
+            namespace 'com.local.wifi'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.local.wifi'
+              minSdk 29
+              targetSdk 34
+              versionCode 1
+              versionName '0.1'
+            }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+            <application android:label="WiFi Giriş" android:allowBackup="false" android:networkSecurityConfig="@xml/network" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/network.xml <<'EOF'
+          <network-security-config><base-config cleartextTrafficPermitted="false"/><domain-config cleartextTrafficPermitted="true"><domain>192.168.1.20</domain></domain-config></network-security-config>
+          EOF
+          cat > app/src/main/java/com/local/wifi/MainActivity.kt <<'EOF'
+          package com.local.wifi
+          import android.app.*
+          import android.os.*
+          import android.content.*
+          import android.net.*
+          import android.security.keystore.*
+          import android.util.Base64
+          import android.view.*
+          import android.webkit.*
+          import android.widget.*
+          import org.json.*
+          import java.security.KeyStore
+          import javax.crypto.*
+          import javax.crypto.spec.GCMParameterSpec
+
+          class MainActivity : Activity() {
+            private val host = "192.168.1.20"
+            private lateinit var web: WebView
+            private lateinit var status: TextView
+            private lateinit var cm: ConnectivityManager
+            private var mode = ""
+            private var wifi: Network? = null
+            private var profile = JSONObject()
+            private val prefs by lazy { getSharedPreferences("vault", MODE_PRIVATE) }
+            private fun key(): javax.crypto.SecretKey {
+              val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+              val old = ks.getKey("wifi-profile", null)
+              if (old != null) return old as javax.crypto.SecretKey
+              return KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
+                init(KeyGenParameterSpec.Builder("wifi-profile", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+              }.generateKey()
+            }
+            private fun save() {
+              val c = Cipher.getInstance("AES/GCM/NoPadding")
+              c.init(Cipher.ENCRYPT_MODE, key())
+              prefs.edit().putString("data", Base64.encodeToString(c.iv + c.doFinal(profile.toString().toByteArray()), Base64.NO_WRAP)).apply()
+            }
+            private fun restore() {
+              try {
+                val b = Base64.decode(prefs.getString("data", "") ?: "", Base64.NO_WRAP)
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, b.copyOfRange(0,12)))
+                profile = JSONObject(String(c.doFinal(b.copyOfRange(12,b.size))))
+              } catch (_: Exception) { profile = JSONObject() }
+            }
+            private fun allowed(u: Uri): Boolean = u.host == host && (u.scheme == "http" || u.scheme == "https")
+            override fun onCreate(s: Bundle?) {
+              super.onCreate(s)
+              window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+              restore()
+              cm = getSystemService(ConnectivityManager::class.java)
+              val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(12,12,12,0) }
+              status = TextView(this).apply { text = "Önce Turing ağına bağlan. Bilgileri ayarlardan gir." }
+              root.addView(status)
+              fun button(t: String, f: () -> Unit) { root.addView(Button(this).apply { text=t; setOnClickListener { f() } }) }
+              button("Bilgiler / SMS şifresi") { settings() }
+              button("Günlük kayıt ekranı") { open("register") }
+              button("Mevcut şifreyle giriş") { open("login") }
+              button("Bu sayfayı doldur") { fill() }
+              button("Teknik teşhis (kişisel veri yok)") { diagnose() }
+              web = WebView(this)
+              web.settings.javaScriptEnabled = true
+              web.settings.domStorageEnabled = true
+              web.settings.allowFileAccess = false
+              web.settings.allowContentAccess = false
+              web.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+              web.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                  if (allowed(r.url)) return false
+                  status.text = "Portal dışı adres engellendi."
+                  return true
+                }
+                override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+                  if (allowed(r.url) || r.url.scheme == "data") return null
+                  return WebResourceResponse("text/plain","UTF-8",java.io.ByteArrayInputStream(ByteArray(0)))
+                }
+                override fun onPageFinished(v: WebView, url: String) {
+                  if (allowed(Uri.parse(url))) { status.text = "Portal açıldı. Gerekirse formu doldur."; fill() }
+                }
+              }
+              web.setDownloadListener { url, _, _, _, _ ->
+                mode = ""
+                status.text = "KVKK belgesi: okumak için normal portalı kullanabilir, ardından burada devam edebilirsin."
+                if (allowed(Uri.parse(url))) AlertDialog.Builder(this).setMessage("KVKK belgesini kurumun normal giriş ekranından okuyup kabul et. Kayıt formuna dönünce Bu sayfayı doldur düğmesini kullan.").setPositiveButton("Tamam",null).show()
+              }
+              root.addView(web, LinearLayout.LayoutParams(-1,0,1f))
+              setContentView(root)
+            }
+            private fun settings() {
+              val box = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(32,8,32,8) }
+              val keys = listOf("tc","first","last","phone","pass")
+              val names = listOf("TC kimlik numarası","Ad","Soyad","Telefon (5xx...)","Güncel SMS şifresi")
+              val edits = keys.mapIndexed { i,k ->
+                EditText(this).apply {
+                  hint=names[i]; setText(profile.optString(k)); isSingleLine=true
+                  inputType=if(i==4) 129 else if(i==0 || i==3) 2 else 1
+                  box.addView(this)
+                }
+              }
+              AlertDialog.Builder(this).setTitle("Yalnızca cihazda saklanır").setView(box)
+                .setPositiveButton("Kaydet") { _,_ ->
+                  keys.forEachIndexed { i,k -> profile.put(k,edits[i].text.toString().trim()) }
+                  try { save(); status.text="Bilgiler şifreli kaydedildi." } catch (_:Exception) { status.text="Kaydetme başarısız." }
+                }.setNeutralButton("Bilgileri sil") { _,_ -> profile=JSONObject(); prefs.edit().clear().apply() }
+                .setNegativeButton("İptal",null).show()
+            }
+            private fun open(m: String) {
+              val n = cm.allNetworks.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true }
+              if(n==null) { status.text="Wi-Fi bulunamadı."; return }
+              AlertDialog.Builder(this).setTitle("Turing ağına bağlı mısın?")
+                .setMessage("Yalnızca güvenilen kurum ağında devam et. Portal HTTP kullanıyorsa bilgiler ağ üzerinde şifrelenmeden iletilebilir.")
+                .setPositiveButton("Devam") { _,_ ->
+                  if (!cm.bindProcessToNetwork(n)) { status.text="Wi-Fi yönlendirmesi başarısız."; return@setPositiveButton }
+                  wifi=n; mode=m; web.loadUrl("http://"+host+"/")
+                }.setNegativeButton("İptal",null).show()
+            }
+            private fun fill() {
+              if(!allowed(Uri.parse(web.url ?: "")) || wifi == null || cm.getNetworkCapabilities(wifi)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)!=true) return
+              val p = profile.toString()
+              val m = JSONObject.quote(mode)
+              val js = """
+                (function(p,mode){
+                  const norm=s=>(s||'').toLocaleLowerCase('tr').replace(/ı/g,'i').replace(/ş/g,'s').replace(/ü/g,'u').replace(/ö/g,'o').replace(/ç/g,'c').replace(/ğ/g,'g');
+                  const visible=e=>e.getClientRects().length>0&&!e.disabled;
+                  const fields=[...document.querySelectorAll('input')].filter(e=>visible(e)&&!['hidden','checkbox','radio','submit','button'].includes(e.type));
+                  const tag=e=>norm([e.placeholder,e.name,e.id,e.getAttribute('aria-label')].join(' '));
+                  const set=(e,v)=>{if(!e||!v)return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,v);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return true;};
+                  const find=r=>fields.find(e=>r.test(tag(e)));
+                  const pass=find(/sms|sifre|password|passwd/)||fields.find(e=>e.type==='password');
+                  const first=find(/isminiz|adiniz|firstname|first_name|^name /);
+                  const last=find(/soyisim|soyad|lastname|last_name|surname/);
+                  const phone=find(/mobile|telefon|phone|gsm/);
+                  const tc=find(/tckn|kimlik|kullanici|username|^tc /);
+                  if(first&&last&&phone&&tc&&!pass){set(tc,p.tc);set(first,p.first);set(last,p.last);set(phone,p.phone);return 'Kayıt formu dolduruldu. Koşulları okuyup Kayıt Ol tuşuna bas.';}
+                  if(pass&&tc&&!phone){set(tc,p.tc);set(pass,p.pass);return 'Giriş formu dolduruldu. Giriş düğmesine bas.';}
+                  if(mode==='register'){
+                    const s=[...document.querySelectorAll('select')].find(e=>visible(e)&&[...e.options].some(o=>norm(o.text).includes('tckn')));
+                    if(s){const o=[...s.options].find(o=>norm(o.text).includes('tckn')); if(s.value!==o.value){s.value=o.value;s.dispatchEvent(new Event('input',{bubbles:true}));s.dispatchEvent(new Event('change',{bubbles:true}));return 'TCKN seçildi.';}}
+                  }
+                  return 'Form tanınmadı. Elle ilerle veya teknik teşhisi paylaş.';
+                })(""" + p + "," + m + ")"
+              web.evaluateJavascript(js) { result -> status.text = result?.trim('"') ?: "Form kontrol edildi." }
+            }
+            private fun diagnose() {
+              if(!allowed(Uri.parse(web.url ?: ""))) return
+              val js = """JSON.stringify({fields:[...document.querySelectorAll('input,select,button')].map(e=>({tag:e.tagName,type:e.type,name:(e.name||'').replace(/[0-9]{4,}/g,'[redacted]'),id:(e.id||'').replace(/[0-9]{4,}/g,'[redacted]')}))})"""
+              web.evaluateJavascript(js) { raw ->
+                val t = try { JSONTokener(raw).nextValue().toString() } catch (_:Exception) { "Teşhis alınamadı" }
+                AlertDialog.Builder(this).setTitle("Form alanları – paylaşmadan önce kontrol et").setMessage(t).setPositiveButton("Kopyala") { _,_ ->
+                  getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Form teşhisi",t))
+                }.setNegativeButton("Kapat",null).show()
+              }
+            }
+            override fun onDestroy() { cm.bindProcessToNetwork(null); web.destroy(); super.onDestroy() }
+          }
+          EOF
+      - name: Build APK
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          gradle --no-daemon :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WiFi-Giris
+          path: app/build/outputs/apk/debug/app-debug.apk
