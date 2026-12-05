@@ -69,6 +69,13 @@ jobs:
           import android.content.*
           import android.net.*
           import android.net.wifi.WifiManager
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.pdf.PdfRenderer
+          import java.io.File
+          import java.io.IOException
+          import java.net.HttpURLConnection
+          import java.net.URL
           import android.security.keystore.*
           import android.util.Base64
           import android.view.*
@@ -85,6 +92,7 @@ jobs:
             private lateinit var status: TextView
             private lateinit var cm: ConnectivityManager
             private var mode = ""
+            private var pendingLogin = false
             private var wifi: Network? = null
             private lateinit var networkStatus: TextView
             private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
@@ -175,6 +183,7 @@ jobs:
             private fun closePortal() {
               if (wifi == null) return
               mode = ""
+              pendingLogin = false
               wifi = null
               web.stopLoading()
               web.loadUrl("about:blank")
@@ -214,17 +223,112 @@ jobs:
                   if (allowed(r.url) || r.url.scheme == "data") return null
                   return WebResourceResponse("text/plain","UTF-8",java.io.ByteArrayInputStream(ByteArray(0)))
                 }
+                override fun onReceivedError(v: WebView, request: WebResourceRequest, error: WebResourceError) {
+                  if (wifi != null && request.isForMainFrame) status.text = "Portal sayfasına ulaşılamadı."
+                }
                 override fun onPageFinished(v: WebView, url: String) {
                   if (wifi != null && url == v.url && allowed(Uri.parse(url))) { status.text = "Portal açıldı. Gerekirse formu doldur."; fill() }
                 }
               }
-              web.setDownloadListener { url, _, _, _, _ ->
-                status.text = "KVKK belgesi: okumak için normal portalı kullanabilir, ardından burada devam edebilirsin."
-                if (allowed(Uri.parse(url))) AlertDialog.Builder(this).setMessage("KVKK belgesini kurumun normal giriş ekranından okuyup kabul et. Kayıt formuna dönünce Bu sayfayı doldur düğmesini kullan.").setPositiveButton("Tamam",null).show()
+              web.setDownloadListener { url, userAgent, _, _, _ ->
+                val uri = Uri.parse(url)
+                if (allowed(uri) && uri.lastPathSegment.equals("wifi_kvkk.pdf", ignoreCase = true)) {
+                  showKvkk(url, userAgent)
+                } else {
+                  status.text = "Portal dosyası uygulama içinde açılamadı."
+                }
               }
               root.addView(web, LinearLayout.LayoutParams(-1,0,1f))
               setContentView(root)
             }
+            private fun showKvkk(url: String, userAgent: String?) {
+              val network = wifi ?: return
+              if (network != turing()) return
+              val cookies = CookieManager.getInstance().getCookie(url)
+              val referer = web.url?.let(Uri::parse)?.takeIf(::allowed)?.buildUpon()?.clearQuery()?.fragment(null)?.build()
+              status.text = "KVKK belgesi açılıyor."
+              Thread {
+                try {
+                  val file = File.createTempFile("kvkk-", ".pdf", cacheDir)
+                  try {
+                    val connection = network.openConnection(URL(url)) as HttpURLConnection
+                    try {
+                      connection.instanceFollowRedirects = false
+                      connection.connectTimeout = 5000
+                      connection.readTimeout = 5000
+                      if (!cookies.isNullOrEmpty()) connection.setRequestProperty("Cookie", cookies)
+                      if (!userAgent.isNullOrEmpty()) connection.setRequestProperty("User-Agent", userAgent)
+                      if (referer != null) connection.setRequestProperty("Referer", referer.toString())
+                      if (connection.responseCode != 200) throw IOException("PDF response")
+                      connection.inputStream.use { input ->
+                        file.outputStream().use { output ->
+                          val buffer = ByteArray(8192)
+                          var count = 0
+                          while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            count += read
+                            if (count > 5 * 1024 * 1024) throw IOException("PDF size")
+                            output.write(buffer, 0, read)
+                          }
+                        }
+                      }
+                    } finally { connection.disconnect() }
+                    val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    val renderer = try { PdfRenderer(descriptor) } catch (error: Exception) {
+                      descriptor.close()
+                      throw error
+                    }
+                    runOnUiThread {
+                      if (wifi != network || isFinishing || isDestroyed) renderer.close()
+                      else showPdf(renderer)
+                    }
+                  } finally { file.delete() }
+                } catch (_: Exception) {
+                  runOnUiThread {
+                    if (wifi == network) status.text = "KVKK belgesi açılamadı. Belgeyi Android'in Wi-Fi oturum açma ekranından okuyabilirsin."
+                  }
+                }
+              }.start()
+            }
+
+            private fun showPdf(renderer: PdfRenderer) {
+              if (renderer.pageCount == 0) { renderer.close(); return }
+              val image = ImageView(this).apply { adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER }
+              val dialog = AlertDialog.Builder(this).setTitle("KVKK")
+                .setView(ScrollView(this).apply { addView(image) })
+                .setPositiveButton("Kapat", null).setNegativeButton("Önceki", null)
+                .setNeutralButton("Sonraki", null).create()
+              var pageNumber = 0
+              fun render() {
+                try {
+                  renderer.openPage(pageNumber).use { page ->
+                    val scale = minOf(2f, 1600f / maxOf(page.width, page.height))
+                    val bitmap = Bitmap.createBitmap(
+                      (page.width * scale).toInt().coerceAtLeast(1),
+                      (page.height * scale).toInt().coerceAtLeast(1),
+                      Bitmap.Config.ARGB_8888
+                    )
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    image.setImageBitmap(bitmap)
+                  }
+                  dialog.setTitle("KVKK · ${pageNumber + 1}/${renderer.pageCount}")
+                  dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = pageNumber > 0
+                  dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = pageNumber + 1 < renderer.pageCount
+                } catch (_: Exception) {
+                  status.text = "KVKK sayfası görüntülenemedi."
+                  dialog.dismiss()
+                }
+              }
+              dialog.setOnDismissListener { renderer.close() }
+              dialog.show()
+              dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { pageNumber--; render() }
+              dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { pageNumber++; render() }
+              status.text = "Belgeyi okuduktan sonra kayıt formundaki koşulları değerlendirebilirsin."
+              render()
+            }
+
             private fun settings() {
               val box = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(32,8,32,8) }
               val keys = listOf("tc","first","last","phone","pass")
@@ -255,7 +359,7 @@ jobs:
                 status.text = "Turing üzerinden internet erişimi var."
                 return
               }
-              if (wifi == n) { mode = m; web.loadUrl("http://" + host + "/"); return }
+              if (wifi == n) { mode = m; pendingLogin = m == "login"; web.loadUrl("http://" + host + "/"); return }
               AlertDialog.Builder(this).setTitle("Turing portalı")
                 .setMessage("Portal HTTP kullanıyor. Gönderdiğin bilgiler Wi-Fi ağında şifrelenmeden iletilebilir.")
                 .setPositiveButton("Devam") { _,_ ->
@@ -264,7 +368,7 @@ jobs:
                     return@setPositiveButton
                   }
                   if (!cm.bindProcessToNetwork(n)) { status.text="Wi-Fi yönlendirmesi başarısız."; return@setPositiveButton }
-                  wifi=n; mode=m; web.loadUrl("http://"+host+"/")
+                  wifi=n; mode=m; pendingLogin = m == "login"; web.loadUrl("http://"+host+"/")
                 }.setNegativeButton("İptal",null).show()
             }
             private fun fill() {
@@ -274,8 +378,11 @@ jobs:
                 keys.forEach { put(it, profile.optString(it)) }
               }.toString()
               val m = JSONObject.quote(mode)
+              val submit = pendingLogin
+              pendingLogin = false
               val js = """
-                (function(p,mode){
+                (function(p,mode,submit){
+                  if(!['http://192.168.1.20','https://192.168.1.20'].includes(location.origin))return '';
                   const norm=s=>(s||'').toLocaleLowerCase('tr').replace(/ı/g,'i').replace(/ş/g,'s').replace(/ü/g,'u').replace(/ö/g,'o').replace(/ç/g,'c').replace(/ğ/g,'g');
                   const visible=e=>e.getClientRects().length>0&&!e.disabled;
                   const fields=[...document.querySelectorAll('input')].filter(e=>visible(e)&&!['hidden','checkbox','radio','submit','button'].includes(e.type));
@@ -288,13 +395,33 @@ jobs:
                   const phone=find(/mobile|telefon|phone|gsm/);
                   const tc=find(/tckn|kimlik|kullanici|username|^tc /);
                   if(first&&last&&phone&&tc&&!pass&&new Set([first,last,phone,tc]).size===4&&first.form===last.form&&first.form===phone.form&&first.form===tc.form){set(tc,p.tc);set(first,p.first);set(last,p.last);set(phone,p.phone);return 'Kayıt formu dolduruldu. Koşulları okuyup Kayıt Ol tuşuna bas.';}
-                  if(pass&&tc&&pass!==tc&&!phone&&pass.form===tc.form&&(mode!=='register'||/sms/.test(tag(pass)))){set(tc,p.tc);set(pass,p.pass);return 'Giriş formu dolduruldu. Giriş düğmesine bas.';}
+                  if(pass&&tc&&pass!==tc&&!phone&&pass.form===tc.form&&(mode!=='register'||/sms/.test(tag(pass)))){
+                    if(!p.tc||!p.pass)return 'Giriş için TCKN ve SMS şifresini Bilgiler ekranından kaydet.';
+                    const form=pass.form;
+                    const controls=form ? Array.from(form.elements) : [];
+                    const submitters=controls.filter(e=>visible(e)&&e.type==='submit');
+                    const button=submitters[0];
+                    const action=form ? new URL(form.action,location.href) : null;
+                    const extra=fields.some(e=>e.form===form&&e!==tc&&e!==pass);
+                    const consent=controls.some(e=>visible(e)&&['checkbox','radio'].includes(e.type));
+                    const registration=controls.some(e=>e.tagName==='SELECT'&&visible(e));
+                    const safeSubmit=submit&&form&&action.origin===location.origin&&form.method==='post'&&
+                      (!form.target||form.target==='_self')&&!extra&&!consent&&!registration&&submitters.length===1&&
+                      pass.type==='password'&&/^(giris( yap)?|baglan)$/.test(norm(button.innerText||button.value).trim())&&
+                      !['formaction','formmethod','formtarget'].some(attr=>button.hasAttribute(attr));
+                    set(tc,p.tc);set(pass,p.pass);
+                    if(safeSubmit&&form.reportValidity()){
+                      button.click();
+                      return 'Giriş isteği gönderildi. Android ağ doğrulaması bekleniyor.';
+                    }
+                    return 'Giriş formu dolduruldu. Portalın Giriş düğmesine bas.';
+                  }
                   if(mode==='register'){
                     const s=[...document.querySelectorAll('select')].find(e=>visible(e)&&[...e.options].some(o=>norm(o.text).includes('tckn')));
                     if(s){const o=[...s.options].find(o=>norm(o.text).includes('tckn')); if(s.value!==o.value){s.value=o.value;s.dispatchEvent(new Event('input',{bubbles:true}));s.dispatchEvent(new Event('change',{bubbles:true}));return 'TCKN seçildi.';}}
                   }
                   return 'Form tanınmadı. Elle ilerle veya teknik teşhisi paylaş.';
-                })(""" + p + "," + m + ")"
+                })(""" + p + "," + m + "," + submit + ")"
               web.evaluateJavascript(js) { result -> status.text = result?.trim('"') ?: "Form kontrol edildi." }
             }
             private fun diagnose() {
