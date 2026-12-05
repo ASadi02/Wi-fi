@@ -37,8 +37,8 @@ jobs:
               applicationId 'com.local.wifi'
               minSdk 29
               targetSdk 34
-              versionCode 1
-              versionName '0.1'
+              versionCode 2
+              versionName '0.2'
             }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
             kotlinOptions { jvmTarget = '17' }
@@ -49,6 +49,9 @@ jobs:
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
             <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
             <application android:label="WiFi Giriş" android:allowBackup="false" android:networkSecurityConfig="@xml/network" android:theme="@android:style/Theme.Material.Light.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
@@ -65,6 +68,7 @@ jobs:
           import android.os.*
           import android.content.*
           import android.net.*
+          import android.net.wifi.WifiManager
           import android.security.keystore.*
           import android.util.Base64
           import android.view.*
@@ -82,6 +86,16 @@ jobs:
             private lateinit var cm: ConnectivityManager
             private var mode = ""
             private var wifi: Network? = null
+            private lateinit var networkStatus: TextView
+            private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+              override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                runOnUiThread { if (watchingWifi) refreshNetwork() }
+              }
+              override fun onLost(network: Network) {
+                runOnUiThread { if (watchingWifi) refreshNetwork() }
+              }
+            }
+            private var watchingWifi = false
             private var profile = JSONObject()
             private val prefs by lazy { getSharedPreferences("vault", MODE_PRIVATE) }
             private fun key(): javax.crypto.SecretKey {
@@ -105,7 +119,67 @@ jobs:
                 profile = JSONObject(String(c.doFinal(b.copyOfRange(12,b.size))))
               } catch (_: Exception) { profile = JSONObject() }
             }
-            private fun allowed(u: Uri): Boolean = u.host == host && (u.scheme == "http" || u.scheme == "https")
+            private fun allowed(u: Uri): Boolean = u.userInfo == null && u.host == host &&
+              ((u.scheme == "http" && (u.port == -1 || u.port == 80)) ||
+               (u.scheme == "https" && (u.port == -1 || u.port == 443)))
+
+            private fun hasLocation() =
+              checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+            @Suppress("DEPRECATION")
+            private fun turing(): Network? {
+              if (!hasLocation()) return null
+              val info = applicationContext.getSystemService(WifiManager::class.java).connectionInfo
+              if (info?.ssid?.removeSurrounding("\"") != "Turing") return null
+              return cm.allNetworks.filter { network ->
+                cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+              }.singleOrNull()
+            }
+
+            private fun refreshNetwork() {
+              val network = turing()
+              val caps = network?.let(cm::getNetworkCapabilities)
+              val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+              networkStatus.text = when {
+                !hasLocation() -> "Turing doğrulaması için hassas konum izni gerekiyor."
+                caps == null -> "Turing doğrulanamadı. Wi-Fi ve cihazın konum ayarını kontrol et."
+                validated -> "Turing · Android internet erişimini doğruladı."
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) -> "Turing · Oturum açma gerekiyor."
+                else -> "Turing · İnternet erişimi henüz doğrulanmadı."
+              }
+              if (wifi != null && (wifi != network || validated)) closePortal()
+            }
+
+            override fun onStart() {
+              super.onStart()
+              cm.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), wifiCallback)
+              watchingWifi = true
+              refreshNetwork()
+            }
+
+            override fun onStop() {
+              watchingWifi = false
+              cm.unregisterNetworkCallback(wifiCallback)
+              closePortal()
+              super.onStop()
+            }
+
+            override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+              super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+              if (requestCode == 1) {
+                refreshNetwork()
+                if (hasLocation()) status.text = "Turing durumunu kontrol edip işlem düğmesine tekrar dokun."
+              }
+            }
+
+            private fun closePortal() {
+              if (wifi == null) return
+              mode = ""
+              wifi = null
+              web.stopLoading()
+              web.loadUrl("about:blank")
+              cm.bindProcessToNetwork(null)
+            }
             override fun onCreate(s: Bundle?) {
               super.onCreate(s)
               window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
@@ -113,6 +187,8 @@ jobs:
               cm = getSystemService(ConnectivityManager::class.java)
               val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(12,12,12,0) }
               status = TextView(this).apply { text = "Önce Turing ağına bağlan. Bilgileri ayarlardan gir." }
+              networkStatus = TextView(this)
+              root.addView(networkStatus)
               root.addView(status)
               fun button(t: String, f: () -> Unit) { root.addView(Button(this).apply { text=t; setOnClickListener { f() } }) }
               button("Bilgiler / SMS şifresi") { settings() }
@@ -123,12 +199,14 @@ jobs:
               web = WebView(this)
               web.settings.javaScriptEnabled = true
               web.settings.domStorageEnabled = true
+              web.settings.javaScriptCanOpenWindowsAutomatically = false
+              web.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
               web.settings.allowFileAccess = false
               web.settings.allowContentAccess = false
               web.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
               web.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
-                  if (allowed(r.url)) return false
+                  if (wifi != null && allowed(r.url)) return false
                   status.text = "Portal dışı adres engellendi."
                   return true
                 }
@@ -137,11 +215,10 @@ jobs:
                   return WebResourceResponse("text/plain","UTF-8",java.io.ByteArrayInputStream(ByteArray(0)))
                 }
                 override fun onPageFinished(v: WebView, url: String) {
-                  if (allowed(Uri.parse(url))) { status.text = "Portal açıldı. Gerekirse formu doldur."; fill() }
+                  if (wifi != null && url == v.url && allowed(Uri.parse(url))) { status.text = "Portal açıldı. Gerekirse formu doldur."; fill() }
                 }
               }
               web.setDownloadListener { url, _, _, _, _ ->
-                mode = ""
                 status.text = "KVKK belgesi: okumak için normal portalı kullanabilir, ardından burada devam edebilirsin."
                 if (allowed(Uri.parse(url))) AlertDialog.Builder(this).setMessage("KVKK belgesini kurumun normal giriş ekranından okuyup kabul et. Kayıt formuna dönünce Bu sayfayı doldur düğmesini kullan.").setPositiveButton("Tamam",null).show()
               }
@@ -167,25 +244,42 @@ jobs:
                 .setNegativeButton("İptal",null).show()
             }
             private fun open(m: String) {
-              val n = cm.allNetworks.firstOrNull { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true }
-              if(n==null) { status.text="Wi-Fi bulunamadı."; return }
-              AlertDialog.Builder(this).setTitle("Turing ağına bağlı mısın?")
-                .setMessage("Yalnızca güvenilen kurum ağında devam et. Portal HTTP kullanıyorsa bilgiler ağ üzerinde şifrelenmeden iletilebilir.")
+              refreshNetwork()
+              if (!hasLocation()) {
+                requestPermissions(arrayOf(android.Manifest.permission.ACCESS_COARSE_LOCATION, android.Manifest.permission.ACCESS_FINE_LOCATION), 1)
+                return
+              }
+              val n = turing()
+              if (n == null) { status.text = "Turing ağı doğrulanamadı."; return }
+              if (cm.getNetworkCapabilities(n)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) {
+                status.text = "Turing üzerinden internet erişimi var."
+                return
+              }
+              if (wifi == n) { mode = m; web.loadUrl("http://" + host + "/"); return }
+              AlertDialog.Builder(this).setTitle("Turing portalı")
+                .setMessage("Portal HTTP kullanıyor. Gönderdiğin bilgiler Wi-Fi ağında şifrelenmeden iletilebilir.")
                 .setPositiveButton("Devam") { _,_ ->
+                  if (turing() != n) {
+                    status.text = "Turing bağlantısı değişti."
+                    return@setPositiveButton
+                  }
                   if (!cm.bindProcessToNetwork(n)) { status.text="Wi-Fi yönlendirmesi başarısız."; return@setPositiveButton }
                   wifi=n; mode=m; web.loadUrl("http://"+host+"/")
                 }.setNegativeButton("İptal",null).show()
             }
             private fun fill() {
-              if(!allowed(Uri.parse(web.url ?: "")) || wifi == null || cm.getNetworkCapabilities(wifi)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)!=true) return
-              val p = profile.toString()
+              if(!allowed(Uri.parse(web.url ?: "")) || wifi == null || wifi != turing()) return
+              val p = JSONObject().apply {
+                val keys = if (mode == "register") listOf("tc", "first", "last", "phone", "pass") else listOf("tc", "pass")
+                keys.forEach { put(it, profile.optString(it)) }
+              }.toString()
               val m = JSONObject.quote(mode)
               val js = """
                 (function(p,mode){
                   const norm=s=>(s||'').toLocaleLowerCase('tr').replace(/ı/g,'i').replace(/ş/g,'s').replace(/ü/g,'u').replace(/ö/g,'o').replace(/ç/g,'c').replace(/ğ/g,'g');
                   const visible=e=>e.getClientRects().length>0&&!e.disabled;
                   const fields=[...document.querySelectorAll('input')].filter(e=>visible(e)&&!['hidden','checkbox','radio','submit','button'].includes(e.type));
-                  const tag=e=>norm([e.placeholder,e.name,e.id,e.getAttribute('aria-label')].join(' '));
+                  const tag=e=>norm([e.placeholder,e.name,e.id,e.getAttribute('aria-label'), ...Array.from(e.labels||[], label=>label.textContent)].join(' '));
                   const set=(e,v)=>{if(!e||!v)return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,v);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return true;};
                   const find=r=>fields.find(e=>r.test(tag(e)));
                   const pass=find(/sms|sifre|password|passwd/)||fields.find(e=>e.type==='password');
@@ -193,8 +287,8 @@ jobs:
                   const last=find(/soyisim|soyad|lastname|last_name|surname/);
                   const phone=find(/mobile|telefon|phone|gsm/);
                   const tc=find(/tckn|kimlik|kullanici|username|^tc /);
-                  if(first&&last&&phone&&tc&&!pass){set(tc,p.tc);set(first,p.first);set(last,p.last);set(phone,p.phone);return 'Kayıt formu dolduruldu. Koşulları okuyup Kayıt Ol tuşuna bas.';}
-                  if(pass&&tc&&!phone){set(tc,p.tc);set(pass,p.pass);return 'Giriş formu dolduruldu. Giriş düğmesine bas.';}
+                  if(first&&last&&phone&&tc&&!pass&&new Set([first,last,phone,tc]).size===4&&first.form===last.form&&first.form===phone.form&&first.form===tc.form){set(tc,p.tc);set(first,p.first);set(last,p.last);set(phone,p.phone);return 'Kayıt formu dolduruldu. Koşulları okuyup Kayıt Ol tuşuna bas.';}
+                  if(pass&&tc&&pass!==tc&&!phone&&pass.form===tc.form&&(mode!=='register'||/sms/.test(tag(pass)))){set(tc,p.tc);set(pass,p.pass);return 'Giriş formu dolduruldu. Giriş düğmesine bas.';}
                   if(mode==='register'){
                     const s=[...document.querySelectorAll('select')].find(e=>visible(e)&&[...e.options].some(o=>norm(o.text).includes('tckn')));
                     if(s){const o=[...s.options].find(o=>norm(o.text).includes('tckn')); if(s.value!==o.value){s.value=o.value;s.dispatchEvent(new Event('input',{bubbles:true}));s.dispatchEvent(new Event('change',{bubbles:true}));return 'TCKN seçildi.';}}
@@ -205,15 +299,43 @@ jobs:
             }
             private fun diagnose() {
               if(!allowed(Uri.parse(web.url ?: ""))) return
-              val js = """JSON.stringify({fields:[...document.querySelectorAll('input,select,button')].map(e=>({tag:e.tagName,type:e.type,name:(e.name||'').replace(/[0-9]{4,}/g,'[redacted]'),id:(e.id||'').replace(/[0-9]{4,}/g,'[redacted]')}))})"""
+              val js = """
+                (() => {
+                  const path = url => {
+                    const u = new URL(url, location.href);
+                    if (u.origin !== location.origin) return '[portal dışı]';
+                    return u.pathname.split('/').map(part =>
+                      /^[a-zA-Z_-]{1,24}(\.[a-zA-Z]{1,6})?$/.test(part) ? part : (part ? '[gizli]' : '')
+                    ).join('/');
+                  };
+                  const key = value => /^[a-zA-Z_]([a-zA-Z0-9_.:\[\]-]{0,39})$/.test(value || '') &&
+                    !/[0-9]{3}|[a-z0-9]{24}/i.test(value) ? value : '';
+                  const fields = list => Array.from(list).slice(0, 60).map(e => ({
+                    tag: e.tagName, type: e.type, name: key(e.name), id: key(e.id)
+                  }));
+                  return JSON.stringify({
+                    path: path(location.href),
+                    forms: Array.from(document.forms).slice(0, 12).map(form => ({
+                      action: path(form.action), method: form.method, fields: fields(form.elements)
+                    })),
+                    standalone: fields([...document.querySelectorAll('input,select,button')].filter(e => !e.form))
+                  }, null, 2);
+                })()
+              """
               web.evaluateJavascript(js) { raw ->
-                val t = try { JSONTokener(raw).nextValue().toString() } catch (_:Exception) { "Teşhis alınamadı" }
+                val t = try {
+                  var report = JSONObject(JSONTokener(raw).nextValue() as String).toString(2)
+                  listOf("tc", "first", "last", "phone", "pass").map { profile.optString(it) }
+                    .filter { it.isNotBlank() }.distinct().sortedByDescending { it.length }
+                    .forEach { report = report.replace(it, "[gizli]", ignoreCase = true) }
+                  report
+                } catch (_: Exception) { "Teşhis alınamadı" }
                 AlertDialog.Builder(this).setTitle("Form alanları – paylaşmadan önce kontrol et").setMessage(t).setPositiveButton("Kopyala") { _,_ ->
                   getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Form teşhisi",t))
                 }.setNegativeButton("Kapat",null).show()
               }
             }
-            override fun onDestroy() { cm.bindProcessToNetwork(null); web.destroy(); super.onDestroy() }
+            override fun onDestroy() { closePortal(); web.destroy(); super.onDestroy() }
           }
           EOF
       - name: Build APK
