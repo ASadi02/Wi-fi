@@ -37,8 +37,8 @@ jobs:
               applicationId 'com.local.wifi'
               minSdk 29
               targetSdk 34
-              versionCode 2
-              versionName '0.2'
+              versionCode 3
+              versionName '0.3'
             }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
             kotlinOptions { jvmTarget = '17' }
@@ -131,6 +131,52 @@ jobs:
               ((u.scheme == "http" && (u.port == -1 || u.port == 80)) ||
                (u.scheme == "https" && (u.port == -1 || u.port == 443)))
 
+            private fun managementPage(uri: Uri): Boolean =
+              uri.pathSegments.firstOrNull()?.equals("manage", ignoreCase = true) == true
+
+            private fun rejectManagementPage() {
+              closePortal()
+              status.text = "Voyager yönetim girişi engellendi. Portal adresi düğmesinden TCKN ekranının adresini ayarla."
+            }
+
+            private fun portalAddress() {
+              val input = EditText(this).apply {
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+                isSingleLine = true
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                hint = "http://" + host + "/…"
+                setText(profile.optString("portal"))
+              }
+              val dialog = AlertDialog.Builder(this).setTitle("Misafir portalı adresi")
+                .setMessage("Turing ağının normal Wi-Fi oturum açma ekranındaki, TCKN seçeneğinin bulunduğu adresi gir. /manage adresleri yönetim ekranıdır.")
+                .setView(input)
+                .setPositiveButton("Kaydet", null)
+                .setNeutralButton("Wi-Fi ayarları") { _, _ ->
+                  startActivity(Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
+                }
+                .setNegativeButton("İptal", null).create()
+              dialog.show()
+              dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val value = input.text.toString().trim()
+                val uri = Uri.parse(value)
+                if (!allowed(uri) || managementPage(uri) || uri.pathSegments.isEmpty()) {
+                  input.error = "192.168.1.20 üzerindeki TCKN ekranının tam adresini gir."
+                  return@setOnClickListener
+                }
+                val previous = profile.optString("portal")
+                profile.put("portal", value)
+                try {
+                  save()
+                  closePortal()
+                  status.text = "Misafir portalı adresi kaydedildi."
+                  dialog.dismiss()
+                } catch (_: Exception) {
+                  profile.put("portal", previous)
+                  input.error = "Adres kaydedilemedi."
+                }
+              }
+            }
+
             private fun hasLocation() =
               checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
@@ -201,6 +247,7 @@ jobs:
               root.addView(status)
               fun button(t: String, f: () -> Unit) { root.addView(Button(this).apply { text=t; setOnClickListener { f() } }) }
               button("Bilgiler / SMS şifresi") { settings() }
+              button("Portal adresi") { portalAddress() }
               button("Günlük kayıt ekranı") { open("register") }
               button("Mevcut şifreyle giriş") { open("login") }
               button("Bu sayfayı doldur") { fill() }
@@ -215,18 +262,26 @@ jobs:
               web.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
               web.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                  if (managementPage(r.url)) {
+                    if (r.isForMainFrame) rejectManagementPage()
+                    return true
+                  }
                   if (wifi != null && allowed(r.url)) return false
                   status.text = "Portal dışı adres engellendi."
                   return true
                 }
                 override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
-                  if (allowed(r.url) || r.url.scheme == "data") return null
+                  if (!managementPage(r.url) && (allowed(r.url) || r.url.scheme == "data")) return null
                   return WebResourceResponse("text/plain","UTF-8",java.io.ByteArrayInputStream(ByteArray(0)))
                 }
                 override fun onReceivedError(v: WebView, request: WebResourceRequest, error: WebResourceError) {
                   if (wifi != null && request.isForMainFrame) status.text = "Portal sayfasına ulaşılamadı."
                 }
                 override fun onPageFinished(v: WebView, url: String) {
+                  if (wifi != null && url == v.url && managementPage(Uri.parse(url))) {
+                    rejectManagementPage()
+                    return
+                  }
                   if (wifi != null && url == v.url && allowed(Uri.parse(url))) { status.text = "Portal açıldı. Gerekirse formu doldur."; fill() }
                 }
               }
@@ -359,20 +414,24 @@ jobs:
                 status.text = "Turing üzerinden internet erişimi var."
                 return
               }
-              if (wifi == n) { mode = m; pendingLogin = m == "login"; web.loadUrl("http://" + host + "/"); return }
+              val portal = profile.optString("portal", "").ifBlank { "http://" + host + "/" }
+              if (wifi == n) { mode = m; pendingLogin = m == "login"; web.loadUrl(portal); return }
               AlertDialog.Builder(this).setTitle("Turing portalı")
-                .setMessage("Portal HTTP kullanıyor. Gönderdiğin bilgiler Wi-Fi ağında şifrelenmeden iletilebilir.")
+                .setMessage(if (Uri.parse(portal).scheme == "http")
+                  "Portal HTTP kullanıyor. Gönderdiğin bilgiler Wi-Fi ağında şifrelenmeden iletilebilir."
+                  else "Turing misafir portalını Wi-Fi üzerinden aç.")
                 .setPositiveButton("Devam") { _,_ ->
                   if (turing() != n) {
                     status.text = "Turing bağlantısı değişti."
                     return@setPositiveButton
                   }
                   if (!cm.bindProcessToNetwork(n)) { status.text="Wi-Fi yönlendirmesi başarısız."; return@setPositiveButton }
-                  wifi=n; mode=m; pendingLogin = m == "login"; web.loadUrl("http://"+host+"/")
+                  wifi=n; mode=m; pendingLogin = m == "login"; web.loadUrl(portal)
                 }.setNegativeButton("İptal",null).show()
             }
             private fun fill() {
-              if(!allowed(Uri.parse(web.url ?: "")) || wifi == null || wifi != turing()) return
+              val uri = Uri.parse(web.url ?: "")
+              if (!allowed(uri) || managementPage(uri) || wifi == null || wifi != turing()) return
               val p = JSONObject().apply {
                 val keys = if (mode == "register") listOf("tc", "first", "last", "phone", "pass") else listOf("tc", "pass")
                 keys.forEach { put(it, profile.optString(it)) }
@@ -383,6 +442,7 @@ jobs:
               val js = """
                 (function(p,mode,submit){
                   if(!['http://192.168.1.20','https://192.168.1.20'].includes(location.origin))return '';
+                  if(decodeURIComponent(location.pathname).split('/').filter(Boolean)[0]?.toLowerCase()==='manage')return '';
                   const norm=s=>(s||'').toLocaleLowerCase('tr').replace(/ı/g,'i').replace(/ş/g,'s').replace(/ü/g,'u').replace(/ö/g,'o').replace(/ç/g,'c').replace(/ğ/g,'g');
                   const visible=e=>e.getClientRects().length>0&&!e.disabled;
                   const fields=[...document.querySelectorAll('input')].filter(e=>visible(e)&&!['hidden','checkbox','radio','submit','button'].includes(e.type));
